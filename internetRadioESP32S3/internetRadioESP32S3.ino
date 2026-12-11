@@ -327,7 +327,7 @@ const char index_html[] PROGMEM = R"rawliteral(
                     <option value="http://radio.wanderingsheep.net:33001/onechristianradio">one crhistian radio</option>
                     <option value="http://radio.wanderingsheep.net:8012/hopealive">Hope Alive</option>
                     <option value="http://playerservices.streamtheworld.com/api/livestream-redirect/RADIO538.mp3">538 Radio</option>
-                    <option value="http://playerservices.streamtheworld.com/api/livestream-redirect/TLPSTR08.mp3"">538 Classic</option>
+                    <option value="http://playerservices.streamtheworld.com/api/livestream-redirect/TLPSTR08.mp3">538 Classic</option>
                     <option value="http://audio-streaming.qmusic.nl/Qmusic_nl_live.mp3">Q music</option>
                     <option value="http://icecast.omroep.nl/radio1-bb-mp3">npo radio 1</option>
                     <option value="http://str1.hollanddata.eu:8000/;">bright fm</option>
@@ -377,19 +377,94 @@ const char simple_html[] PROGMEM = R"rawliteral(
 
 
 // =====================================
+// Snelle opstartmelodie via directe SPI
+// =====================================
+void playStartupChime() {
+    // Stel de pinnen direct in zonder trage library-initialisatie
+    pinMode(VS1053_CS, OUTPUT);
+    pinMode(VS1053_DCS, OUTPUT);
+    pinMode(VS1053_DREQ, INPUT);
+    digitalWrite(VS1053_CS, HIGH);
+    digitalWrite(VS1053_DCS, HIGH);
+
+    // Wacht heel even tot de VS1053-chip klaar is
+    while (!digitalRead(VS1053_DREQ));
+
+    // 1. Zet de chip aan in testmodus (SM_SDINEW + SM_TESTS = 0x0820)
+    SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+    digitalWrite(VS1053_CS, LOW);
+    SPI.transfer(0x02); // WRITE
+    SPI.transfer(0x00); // SCI_MODE
+    SPI.transfer(0x08);
+    SPI.transfer(0x20);
+    digitalWrite(VS1053_CS, HIGH);
+    while (!digitalRead(VS1053_DREQ));
+
+    // 2. Zet het volume (SCI_VOL = register 0x0B)
+    uint8_t volByte = map(currentVolume, 0, 100, 0xFE, 0x00);
+    digitalWrite(VS1053_CS, LOW);
+    SPI.transfer(0x02); // WRITE
+    SPI.transfer(0x0B); // SCI_VOL
+    SPI.transfer(volByte);
+    SPI.transfer(volByte);
+    digitalWrite(VS1053_CS, HIGH);
+    while (!digitalRead(VS1053_DREQ));
+
+    // 3. Speel de drie oplopende noten direct via de data-lijn (DCS)
+    uint8_t notes[] = { 0x22, 0x26, 0x22 };
+    for (int i = 0; i < 3; i++) {
+        digitalWrite(VS1053_DCS, LOW);
+        uint8_t startCmd[] = { 0x53, 0xEF, 0x6E, notes[i], 0x00, 0x00, 0x00, 0x00 };
+        for (int b = 0; b < 8; b++) SPI.transfer(startCmd[b]);
+        digitalWrite(VS1053_DCS, HIGH);
+
+        delay(250);
+
+        digitalWrite(VS1053_DCS, LOW);
+        uint8_t stopCmd[] = { 0x45, 0x78, 0x69, 0x74, 0x00, 0x00, 0x00, 0x00 };
+
+        for (int b = 0; b < 8; b++) SPI.transfer(stopCmd[b]);
+        digitalWrite(VS1053_DCS, HIGH);
+
+        delay(30);
+    }
+
+    // 4. Reset de chip (SM_RESET = 0x0004) zodat de internetradio schoon start
+    digitalWrite(VS1053_CS, LOW);
+    SPI.transfer(0x02);
+    SPI.transfer(0x00);
+    SPI.transfer(0x08);
+    SPI.transfer(0x04);
+    digitalWrite(VS1053_CS, HIGH);
+    SPI.endTransaction();
+
+    while (!digitalRead(VS1053_DREQ));
+}
+
+
+// =====================================
 // Setup
 // =====================================
 void setup() {
     Serial.begin(9600);
-    delay(1000);
+    delay(50);
+
+    // 1. SPI en VS1053 direct starten voor het snelle opstartgeluid
+    SPI.begin(
+        SPI_CLK_PIN,
+        SPI_MISO_PIN,
+        SPI_MOSI_PIN,
+        VS1053_CS
+    );
+    playStartupChime();
 
     Serial.println();
     Serial.println("ESP32-S3 Web Radio starten");
 
-    // Knop
+    // 2. Knop
     pinMode(BUTTON_PIN, INPUT_PULLUP);
 
-    // OLED
+    // 3. OLED
     Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
 
     displayAvailable = display.begin(OLED_ADDRESS, true);
@@ -405,7 +480,7 @@ void setup() {
         Serial.println("SH1106 niet gevonden");
     }
 
-    // Wifi
+    // 4. Wifi
     WiFi.setSleep(false);
     WiFi.begin(SSID, PSK);
 
@@ -423,14 +498,7 @@ void setup() {
     Serial.print("Webinterface: http://");
     Serial.println(WiFi.localIP());
 
-    // SPI en VS1053
-    SPI.begin(
-        SPI_CLK_PIN,
-        SPI_MISO_PIN,
-        SPI_MOSI_PIN,
-        VS1053_CS
-    );
-
+    // 5. VS1053 stream-decoder starten
     if (!audio.startDecoder(
             VS1053_CS,
             VS1053_DCS,
@@ -458,25 +526,25 @@ void setup() {
     // =================================
     // Webserver: hoofdpagina
     // =================================
-server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
-    String html = FPSTR(index_html);
-    
-    // Bereken de nieuwe volumestappen voor de knoppen
-    int volMinus = currentVolume - 1;
-    int volPlus = currentVolume + 1;
-    
-    // Begrens de waarden netjes tussen 0 en 100
-    if (volMinus < 0) volMinus = 0;
-    if (volPlus > 100) volPlus = 100;
-    
-    // Vervang de placeholders in de HTML met de juiste waarden
-    html.replace("%VOL%", String(currentVolume));
-    html.replace("%VOL_MINUS_1%", String(volMinus));
-    html.replace("%VOL_PLUS_1%", String(volPlus));
-    html.replace("%URL%", currentUrl);
-    
-    request->send(200, "text/html", html);
-});
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
+        String html = FPSTR(index_html);
+
+        // Bereken de nieuwe volumestappen voor de knoppen
+        int volMinus = currentVolume - 1;
+        int volPlus = currentVolume + 1;
+
+        // Begrens de waarden netjes tussen 0 en 100
+        if (volMinus < 0) volMinus = 0;
+        if (volPlus > 100) volPlus = 100;
+
+        // Vervang de placeholders in de HTML met de juiste waarden
+        html.replace("%VOL%", String(currentVolume));
+        html.replace("%VOL_MINUS_1%", String(volMinus));
+        html.replace("%VOL_PLUS_1%", String(volPlus));
+        html.replace("%URL%", currentUrl);
+
+        request->send(200, "text/html", html);
+    });
 
 
     // =================================
@@ -546,37 +614,38 @@ server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
             request->redirect("/");
         }
     );
-  // =================================
-  // Webserver: simpele afstandsbediening
-  // =================================
-  server.on("/simple", HTTP_GET, [](AsyncWebServerRequest* request) {
-    String html = FPSTR(simple_html);
-    request->send(200, "text/html", html);
-  });
 
-  server.on("/ch-up", HTTP_GET, [](AsyncWebServerRequest* request) {
-    nextStation();
-    request->redirect("/simple");
-  });
+    // =================================
+    // Webserver: simpele afstandsbediening
+    // =================================
+    server.on("/simple", HTTP_GET, [](AsyncWebServerRequest* request) {
+        String html = FPSTR(simple_html);
+        request->send(200, "text/html", html);
+    });
 
-  server.on("/ch-down", HTTP_GET, [](AsyncWebServerRequest* request) {
-    prevStation();
-    request->redirect("/simple");
-  });
+    server.on("/ch-up", HTTP_GET, [](AsyncWebServerRequest* request) {
+        nextStation();
+        request->redirect("/simple");
+    });
 
-  server.on("/vol-up", HTTP_GET, [](AsyncWebServerRequest* request) {
-    currentVolume = min(100, currentVolume + 1); // Verhoogt met 5% per klik
-    audio.setVolume(currentVolume);
-    updateDisplay();
-    request->redirect("/simple");
-  });
+    server.on("/ch-down", HTTP_GET, [](AsyncWebServerRequest* request) {
+        prevStation();
+        request->redirect("/simple");
+    });
 
-  server.on("/vol-down", HTTP_GET, [](AsyncWebServerRequest* request) {
-    currentVolume = max(0, currentVolume - 1); // Verlaagt met 5% per klik
-    audio.setVolume(currentVolume);
-    updateDisplay();
-    request->redirect("/simple");
-  });
+    server.on("/vol-up", HTTP_GET, [](AsyncWebServerRequest* request) {
+        currentVolume = min(100, currentVolume + 1);
+        audio.setVolume(currentVolume);
+        updateDisplay();
+        request->redirect("/simple");
+    });
+
+    server.on("/vol-down", HTTP_GET, [](AsyncWebServerRequest* request) {
+        currentVolume = max(0, currentVolume - 1);
+        audio.setVolume(currentVolume);
+        updateDisplay();
+        request->redirect("/simple");
+    });
 
     server.begin();
 
@@ -607,10 +676,10 @@ void loop() {
 
     audio.loop();
 
-        // Print de bufferstatus elke 5000 milliseconden  to check if the psram is actvely used.
-        // adjust psram buffer in Documents\Arduino\libraries\ESP32_VS1053_Stream\src\ESP32_VS1053_Stream.h
-        // into #define VS1053_PSRAM_BUFFER_SIZE (512 * 1024)
-        // if you have psram, activate psram in arduino ide  Tools/PSRAM
+    // Print de bufferstatus elke 5000 milliseconden  to check if the psram is actvely used.
+    // adjust psram buffer in Documents\Arduino\libraries\ESP32_VS1053_Stream\src\ESP32_VS1053_Stream.h
+    // into #define VS1053_PSRAM_BUFFER_SIZE (512 * 1024)
+    // if you have psram, activate psram in arduino ide  Tools/PSRAM
     // if (millis() - lastBufferCheck > 5000) {
     //     size_t used = 0;
     //     size_t capacity = 0;
